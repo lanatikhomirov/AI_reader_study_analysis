@@ -1,0 +1,182 @@
+#loading packages
+```{r}
+library(gvlma)
+library(car)
+library(glmnet)
+library(ggpmisc)
+library(tidyverse)
+library(readr)
+library(dplyr)
+library(ggplot2)
+```
+#loading data
+```{r}
+criticality <- readLines("~~")
+segmentation <- readLines("~~")
+lateralisation <- readLines("~~")
+d_prime <- read_csv("~~")
+c_radiologists <- read_csv("~~")
+ground_truth <- read_csv("~~")
+AI_d <- read_csv("~~")
+
+d_prime <- d_prime %>%
+  mutate(delta_d = D_arm_2-D_arm_1)
+
+c_radiologists <- c_radiologists %>%
+  mutate(delta_c = C_arm_2-C_arm_1)
+```
+#creating prevalence DF
+```{r}
+#creating prevalence from ground truth
+prevalence <- colSums(ground_truth[-1])
+prevalence <- data.frame(prevalence)
+prevalence <- rownames_to_column(prevalence, var = "pathology")
+```
+
+#binarising criticality, segmentation, and lateralisation
+```{r}
+as.list(criticality)
+as.list(segmentation)
+as.list(lateralisation)
+
+regression_df <- as.data.frame(matrix(NA, nrow = length(prevalence$pathology), ncol = 1))
+all_cols <- c("pathology")
+colnames(regression_df) <- all_cols
+regression_df$pathology <- prevalence$pathology
+regression_df
+
+regression_df <- regression_df %>%
+  mutate(criticality = pathology %in% criticality)
+
+regression_df <- regression_df %>%
+  mutate(segmentation = pathology %in% segmentation)
+
+regression_df <- regression_df %>%
+  mutate(lateralisation = pathology %in% lateralisation)
+
+#convert to binary numbers
+regression_df <- regression_df %>%
+  mutate(across(c("criticality","segmentation","lateralisation"), as.integer))
+
+regression_df <- regression_df %>%
+  mutate(prevalence = prevalence$prevalence)%>%
+  mutate(prevalence = prevalence/max(prevalence))
+
+regression_df <- regression_df %>%
+  mutate(arm_1_d = d_prime$D_arm_1)
+
+regression_df <- regression_df %>%
+  mutate(arm_1_c = c_radiologists$C_arm_1)
+
+regression_df <- regression_df %>%
+  mutate(AI_D = AI_d$AI_d)
+
+regression_df <- regression_df %>%
+  mutate(target_arm_2_c = c_radiologists$C_arm_2)
+
+regression_df <- regression_df %>%
+  mutate(target_delta_c = c_radiologists$delta_c)
+
+regression_df <- regression_df %>%
+  mutate(target_arm_2_d = d_prime$D_arm_2)
+
+regression_df <- regression_df %>%
+  mutate(target_delta_d = d_prime$delta_d)
+
+regression_df <- regression_df %>%
+  mutate(delta_ai_d = regression_df$AI_D-regression_df$arm_1_d)
+
+
+```
+#scaling
+```{r}
+regression_df[, c("prevalence","arm_1_d","AI_D","arm_1_c","target_arm_2_c", "target_delta_c", "target_arm_2_d", "target_delta_d","delta_ai_d")]<-scale(regression_df[,c("prevalence","arm_1_d","AI_D","arm_1_c","target_arm_2_c", "target_delta_c", "target_arm_2_d", "target_delta_d","delta_ai_d")])
+
+```
+
+#regression for delta D
+```{r}
+x <- data.matrix(regression_df[, c("criticality", "segmentation", "lateralisation","prevalence", "arm_1_d","arm_1_c")])
+y <- data.matrix(regression_df[, c("target_delta_d")])
+cv.lasso <- cv.glmnet(x, y, alpha=1)
+cv.lasso
+
+best_lambda <- cv.lasso$lambda.min
+best_lambda
+se1_lambda <- cv.lasso$lambda.1se
+```
+#lasso plot
+```{r}
+plot(cv.lasso)
+```
+#results
+```{r}
+best_model <- glmnet(x, y, alpha=1, lambda=best_lambda)
+coef(best_model)
+```
+#basic regression
+```{r}
+model <- lm(target_delta_d ~ segmentation  + prevalence + AI_D + lateralisation + arm_1_d + arm_1_c + delta_ai_d + prevalence * arm_1_d, data=regression_df)
+summary(model)
+
+gvmodel <- gvlma(lm(target_delta_d ~ segmentation  + prevalence + lateralisation + arm_1_d + arm_1_c + delta_ai_d + prevalence * arm_1_d, data=regression_df))
+
+summary(gvmodel)
+
+gvmodel.del <- deletion.gvlma(gvmodel)
+
+summary(gvmodel.del)
+plot(gvmodel.del)
+```
+#Delta C regression 
+```{r}
+x <- data.matrix(regression_df[, c("criticality", "segmentation", "lateralisation", "prevalence", "arm_1_d","arm_1_c", "delta_ai_d")])
+y <- data.matrix(regression_df[, c("target_delta_c")])
+cv.lasso <- cv.glmnet(x, y, alpha=1)
+cv.lasso
+
+best_lambda <- cv.lasso$lambda.min
+best_lambda
+se1_lambda <- cv.lasso$lambda.1se
+
+```
+#lasso plot
+```{r}
+plot(cv.lasso)
+```
+#results
+```{r}
+best_model <- glmnet(x, y, alpha=1, lambda=best_lambda)
+coef(best_model)
+```
+#basic regression
+```{r}
+model <- lm(target_delta_c ~ segmentation  + prevalence + lateralisation + arm_1_d + arm_1_c + delta_ai_d + prevalence * arm_1_d, data=regression_df)
+summary(model)
+```
+
+
+
+
+
+
+
+
+#vif
+```{r}
+model <- lm(target_d ~ segmentation + prevalence + lateralisation + arm_1_d + delta_ai_d + C_arm_1, data=regression_delta_d)
+summary(model)
+
+vif <- vif(model)
+
+vif
+
+cor(regression_delta_d$arm_1_d, regression_delta_d$AI_D)
+
+cor(regression_c$arm_1_d, regression_c$prevalence)
+
+```
+
+
+
+

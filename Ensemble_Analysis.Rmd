@@ -1,0 +1,411 @@
+
+```{r}
+source("~~")
+
+# Get data loaded and prepared following the process used for GLMs
+
+data_dir <- "~~"
+
+# Reader data
+data.arm1 <- read.csv("~~")
+data.arm2 <- read.csv("~~")
+
+# Labeller data
+# seg_paths <- read.table("~~")
+# seg_path_case <-read.csv("~~")
+gt_data <- read.csv(file.path(data_dir, "~~"))
+
+```
+
+
+```{r}
+paths <- colnames(data.arm1)[-c(1,2)]
+arm1_pivot <- data.arm1 %>% pivot_longer(
+  cols=all_of(paths),
+  names_to="classification_finding",
+  values_to="reader_confusion"
+)
+
+arm2_pivot <- data.arm2 %>% pivot_longer(
+  cols=all_of(paths),
+  names_to="classification_finding",
+  values_to="reader_confusion"
+)
+
+# Combine both arms on SIUID, path, and reader
+both_arm_pivot <- bind_rows(arm1_pivot, arm2_pivot, .id="arm")
+gt_pivot <- gt_data %>% pivot_longer(cols=2:125, names_to="classification_finding", values_to="gt")
+
+# Merge with GT and AI on SIUID and path (but not reader)
+reader_df <- both_arm_pivot %>%
+  left_join(gt_pivot, by=c("StudyInstanceUID", "classification_finding"))
+
+```
+
+```{r}
+# Perform intermediate calculations of present (TP | FN), and detected (TP | FP)
+# detected = 1 if participant called it present (regardless of truth)
+# present = 1 if classification finding was actually present in that task
+reader_df <- reader_df %>%
+  mutate(present = reader_confusion %in% c("TP", "FN"),
+         detected = reader_confusion %in% c("TP", "FP"))
+
+```
+
+
+```{r}
+library(tidyverse)
+library(UpSetR)
+
+positive_cases <- reader_df %>%
+  filter(present)
+
+```
+
+# 1. Case Coverage Analysis
+```{r}
+
+ensemble_coverage <- positive_cases %>%
+  group_by(arm, StudyInstanceUID, classification_finding) %>%
+  summarise(
+    n_participants = n(),
+    n_detected = sum(detected),
+    any_detected = any(detected),
+    detection_rate = mean(detected), # What proportion detected it
+    .groups = "drop"
+  )
+
+
+```
+
+```{r}
+arm_coverage_summary <- ensemble_coverage %>%
+  group_by(arm) %>%
+  summarise(
+    total_positive_cases = n(),
+    cases_detected_by_anyone = sum(any_detected),
+    coverage_rate = mean(any_detected) * 100, 
+    mean_redundancy = mean(n_detected), 
+    median_redundancy = median(n_detected),
+    cases_missed_by_all = sum(!any_detected),
+    .groups = "drop"
+  )
+
+
+```
+
+```{r}
+# Quick t-test for coverage rate
+chisq.test(coverage_rate ~ arm, data=ensemble_coverage, )
+```
+
+# Ensemble sensitivity (treat ensemble as single classifier) 
+```{r}
+ensemble_performance <- ensemble_coverage %>%
+  group_by(arm) %>%
+  summarise(
+    true_positives = sum(any_detected), # Detected by >=1 person
+    total_positives = n(),
+    ensemble_sensitivity = true_positives / total_positives,
+    .groups = "drop"
+  )
+
+```
+
+# Individual contribution to ensemble
+```{r}
+individual_contributions <- positive_cases %>%
+  group_by(arm, StudyInstanceUID, classification_finding) %>%
+  mutate(
+    only_detected_by_me = detected & sum(detected) == 1
+  ) %>%
+  group_by(arm, reader) %>%
+  summarise(
+    cases_detected = sum(detected),
+    unique_detections = sum(only_detected_by_me),
+    contribution_rate = unique_detections / cases_detected,
+    .groups = "drop"
+  )
+individual_contributions
+
+contribution_summary <- individual_contributions %>%
+  group_by(arm) %>%
+  summarise(
+    mean_cases_detected = mean(cases_detected),
+    sd_cases_detected = sd(cases_detected),
+    mean_unique_detections = mean(unique_detections),
+    total_unique_across_participants = sum(unique_detections),
+    mean_contribution_rate = mean(contribution_rate),
+    max_contribution_rate = max(contribution_rate),
+    median_contribution_rate = median(contribution_rate),
+    min_contribution_rate = min(contribution_rate),
+    .groups = "drop"
+  )
+
+```
+
+# 4. Complementarity score.
+# How much the ensemble is better than the best individual.
+```{r}
+complementarity <- positive_cases %>%
+  group_by(arm) %>%
+  summarise(
+    # Best individual sensitivity
+    best_individual = max(tapply(detected, reader, mean)),
+    # Ensemble sensitivity
+    ensemble = mean(tapply(detected, paste(classification_finding, StudyInstanceUID),
+                           function(x) any(x))),
+    # Complementarity gain
+    complementarity = ensemble - best_individual,
+    relative_gain = (ensemble - best_individual) / best_individual * 100,
+    .groups = "drop"
+  )
+
+```
+
+# Miss Correlation Analysis
+```{r}
+# Create reader x case matrix
+miss_matrix <- positive_cases %>%
+  mutate(missed = 1-detected, 
+         case_id = paste(StudyInstanceUID, classification_finding, sep="_")) %>%
+  select(arm, reader, case_id, missed) %>%
+  pivot_wider(names_from = reader, values_from = missed, values_fill = 0)
+print(miss_matrix)
+
+# Calculate pairwise correlation of misses
+calc_miss_correlation <- function(arm_data) {
+  mat <- arm_data %>% select(-case_id) %>% as.matrix()
+  cor_mat <- cor(mat, use="pairwise.complete.obs")
+  mean_cor <- mean(cor_mat[upper.tri(cor_mat)])
+  return(mean_cor)
+}
+
+miss_correlations <- miss_matrix %>%
+  group_by(arm) %>%
+  group_modify(~tibble(mean_miss_correlation = calc_miss_correlation(.x))) %>%
+  ungroup()
+
+```
+
+
+# Detection overlapping patterns
+```{r}
+# How many cases detected by exactly 0, 1, 2, 3,... participants?
+detection_histogram <- ensemble_coverage %>%
+  group_by(arm, n_detected) %>%
+  summarise(n_cases = n(), .groups="drop") %>%
+  group_by(arm) %>%
+  mutate(n_cases_cum = cumsum(n_cases)) %>%
+  ungroup()
+detection_histogram
+
+ggplot(detection_histogram, aes(x = n_detected, y=n_cases, fill=arm, color=arm)) + 
+  geom_col(position = "dodge") +
+  geom_line(aes(x=n_detected, y=n_cases_cum/4, group=arm)) +
+  scale_y_continuous(
+    # First axis
+    name = "Number of Cases per n_detected",
+    sec.axis = sec_axis(~.*4, name="Cumulative number of cases")) +
+  labs(title="Distribution of Detection Redundancy",
+       subtitle = "How many participants detected each positive case?",
+       x = "Number of Participants Detecting Case",
+       y = "Number of Cases") +
+  theme_minimal()
+```
+
+```{r}
+library(parallel) 
+sample_readers = 3
+
+set.seed(123)
+n_readers = 20
+
+# Calculate ensemble metrics for a triplet
+
+calculate_subgroup_metrics <- function(reader_group, data) {
+  # Arm is not included in the data. Assume a single arm has been provided
+  group_data <- data %>%
+    filter(reader %in% reader_group)
+  
+  # Calculate ensemble-level metrics
+  ensemble_results <- group_data %>%
+    group_by(classification_finding, StudyInstanceUID) %>%
+    summarise(
+      n_detected = sum(detected),
+      any_detected = any(detected),
+      all_detected = all(detected),
+      .groups = "drop"
+    )
+
+  # Calculate metrics
+  total_cases <- nrow(ensemble_results)
+  
+  metrics <- list(
+    # Mean detections per person
+    mean_detections = sum(ensemble_results$n_detected) / length(reader_group),
+
+    # Cases detected by at least 1
+    cases_detected_by_anyone = sum(ensemble_results$any_detected),
+    
+    # Coverage rate: % of cases detected by at least 1 participant
+    coverage_rate = mean(ensemble_results$any_detected),
+    
+    # Cases missed by all
+    cases_missed_by_all = sum(!ensemble_results$any_detected), 
+    
+    
+    # Mean redundancy: average number of participants detecting each case
+    mean_redundancy = mean(ensemble_results$n_detected),
+    
+    # Miss correlation: Correlation of missed detections between participants
+    miss_correlation = calculate_miss_correlation(group_data)
+  )
+   
+  return(as_tibble(metrics))
+}
+
+calculate_miss_correlation <- function(group_data) {
+  # Create participant x case matrix of misses
+  miss_matrix <- group_data %>%
+    mutate(
+      missed = 1-detected,
+      case_id = paste(classification_finding, StudyInstanceUID, sep="_")
+    ) %>%
+    select(reader, case_id, missed) %>%
+    pivot_wider(names_from = reader, values_from = missed) %>%
+    select(-case_id)
+  
+  # Calcualte pairwise correlations
+  cor_mat <- cor(miss_matrix, use = "pairwise.complete.obs")
+  mean_cor <- mean(cor_mat[upper.tri(cor_mat)])
+  return(mean_cor)
+}
+
+# RUN BOOTSTRAP
+subsample_bootstrap <- function(detection_data, group_size, n_bootstrap = 1000, n_combos_per_boot = 100) {
+  
+}
+
+```
+
+
+```{r}
+all_results <- tibble()
+group_sizes <- c(2, 3, 4, 5, 6, 7, 8, 9)
+results_list <- vector("list", length(group_size))
+
+for (i in seq_along(group_sizes)) {
+  group_size = group_sizes[i]
+  # Run simulations for both arms
+  arm1_results <- run_ensemble_simulation(positive_cases, arm_name=1, group_size=group_size, use_parallel=TRUE)
+  arm2_results <- run_ensemble_simulation(positive_cases, arm_name=2, group_size=group_size, use_parallel=TRUE)
+  
+  group_size_results <- bind_rows(arm1_results, arm2_results)
+  results_list[[i]] <- group_size_results
+} 
+
+```
+
+```{r}
+all_results <- bind_rows(results_list, .id="group_size")
+all_results$group_size <- as.integer(all_results$group_size) + 1 
+# all_results$group_size <- all_results$group_size + 1
+# tail(test_results)
+write.csv(all_results, "~~")
+
+```
+
+
+# Calculate Summary satistics
+```{r}
+summary_stats <- all_results %>%
+  group_by(group_size, arm) %>%
+  summarise(
+    n_combinations = n(),
+    
+    # Coverage Rate
+    coverage_mean = mean(coverage_rate),
+    coverage_sd = sd(coverage_rate),
+    coverage_median = median(coverage_rate),
+    coverage_q25 = quantile(coverage_rate, 0.25),
+    coverage_q75 = quantile(coverage_rate, 0.75),
+    coverage_min = min(coverage_rate),
+    coverage_max = max(coverage_rate),
+    
+    # Miss Correlation
+    miss_corr_mean = mean(miss_correlation, na.rm = TRUE),
+    miss_corr_sd = sd(miss_correlation, na.rm = TRUE),
+    miss_corr_median = median(miss_correlation, na.rm = TRUE),
+    miss_corr_q25 = quantile(miss_correlation, 0.25, na.rm = TRUE),
+    miss_corr_q75 = quantile(miss_correlation, 0.75, na.rm = TRUE),
+    
+    # Mean Redundancy
+    redundancy_mean = mean(mean_redundancy),
+    redundancy_sd = sd(mean_redundancy),
+    redundancy_median = median(mean_redundancy),
+    redundancy_q25 = quantile(mean_redundancy, 0.25),
+    redundancy_q75 = quantile(mean_redundancy, 0.75),
+    
+    .groups = "drop"
+  )
+
+```
+
+```{r}
+summary_stats$arm <- as.factor(summary_stats$arm)
+summary_stats
+ggplot(summary_stats, aes(x=group_size, group=arm)) +
+  geom_line(aes(y=coverage_mean, color=arm))
+
+ggplot(summary_stats, aes(x=group_size, group=arm)) +
+  geom_line(aes(y=miss_corr_mean, color=arm))
+
+ggplot(summary_stats, aes(x=group_size, group=arm)) +
+  geom_line(aes(y=redundancy_mean, color=arm))
+
+```
+
+
+```{r}
+subsample_bootstrap <- function(positive_cases, group_size, n_bootstrap = 1000, n_combos_per_boot = 10){
+  # Note the outer-inner loop structure allows us to bootstrap estimates of the central tendency. Then SD of the bootstrap results is for the SD of the mean, not the variance of individual performances.
+  participants_by_arm <- positive_cases %>%
+    group_by(arm) %>%
+    summarise(participants = list(unique(reader)))
+  
+  boot_results <- map_df(1:n_bootstrap, function(b) {
+    map_df(1:nrow(participants_by_arm), function(i) {
+      arm_label <- participants_by_arm$arm[i]
+      participants <- participants_by_arm$participants[[i]]
+      
+      # Sample n_combos_per_boot combinations
+      combos <- replicate(n_combos_per_boot, {
+        sample(participants, group_size)
+      }, simplify = FALSE)
+      
+      # Calculate metrics for each combo
+      combo_metrics <- map_df(combos, function(combo) {
+        calculate_subgroup_metrics(combo, 
+                                   positive_cases %>% filter(arm == arm_label))
+      })
+      
+      # Return mean across this bootstrap sample
+      tibble(
+        bootstrap_id = b,
+        arm = arm_label,
+        group_size = group_size,
+        mean_coverage = mean(combo_metrics$coverage_rate), 
+        mean_miss_corr = mean(combo_metrics$miss_correlation)
+      )
+    })
+  })
+
+return(boot_results)
+}
+
+temp_res <- subsample_bootstrap(positive_cases, group_size=2, n_bootstrap = 20, n_combos_per_boot = 20)
+
+```
+
+

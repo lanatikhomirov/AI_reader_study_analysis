@@ -1,0 +1,708 @@
+
+```{r}
+library(emmeans)
+library(brms)
+library(tidyverse)
+library(broom.mixed)
+library(knitr)
+library(tibble)
+library(ggplot2)
+library(ggeffects)
+library(ggridges)
+library(posterior)
+library(tidybayes)
+library(ggdist)
+```
+
+```{r}
+fit <- readRDS("~~")
+summary(fit)
+```
+
+```{r}
+# --- FIXED EFFECTS (Odds Ratios) ---
+# Extract posterior summaries of fixed effects
+fixef_tbl <- fixef(fit, probs = c(.025, .975)) %>%
+  as.data.frame() %>%
+  rownames_to_column("Predictor") %>%
+  mutate(
+    OddsRatio = exp(Estimate),
+    OR_lower = exp(Q2.5),
+    OR_upper = exp(Q97.5)
+  ) %>%
+  select(
+    Predictor,
+    Estimate,
+    Est.Error,
+    CrI_lower = Q2.5,
+    CrI_upper = Q97.5,
+    OddsRatio,
+    OR_lower,
+    OR_upper
+  )
+
+kable(
+  fixef_tbl,
+  digits = 3,
+  caption = "Table 1. Posterior summaries of fixed effects from the Bayesian logistic regression model."
+)
+
+```
+
+
+```{r}
+# ----- RANDOM EFFECTS -----
+# library(purrr)
+vc <- VarCorr(fit, summary = TRUE)
+
+ranef_tbl <- map_df(names(vc), function(grp) {
+  x <- vc[[grp]]
+  
+  tibble(
+    group  = grp,
+    effect = rownames(x$sd),     
+    sd      = x$sd[, "Estimate"],
+    sd_lower = x$sd[, "Q2.5"],
+    sd_upper = x$sd[, "Q97.5"]
+  )
+})
+
+ranef_tbl <- ranef_tbl %>%
+  rename(SD = sd, 
+         '95% CrI Lower' = sd_lower,
+         '95% CrI Upper' = sd_upper)
+
+kable(
+  ranef_tbl,
+  digits = 3,
+  caption = "Table 2. Posterior standard deviations for random intercepts."
+)
+```
+
+
+```{r}
+draws <- as_draws_df(fit)
+
+seg_types <- c("normal_rejected",
+               "normal_detected",
+               "no_signal",
+               "failed_segmentation",
+               "successful_segmentation"
+)
+
+pretty_seg_labels <- c(
+  "normal_rejected"                = "Non-segmentable, Not Detected",
+  "normal_detected"         = "Non-segmentable, Detected",
+  "no_signal"               = "Segmentable, Not Detected",
+  "failed_segmentation"     = "Blank Segmentation",
+  "successful_segmentation" = "Displayed Segmentation"
+)
+
+pretty_arm_labels <- c(
+  "1" = "Arm 1",
+  "2" = "Arm 2"
+)
+
+prob_list <- list()
+
+# Reference seg_type is captured by Intercept
+for (seg in seg_types) {
+  if (seg == "normal_rejected") {
+    logit <- draws$b_Intercept
+  } else {
+    # main effect of seg_type
+    logit <- draws$b_Intercept + draws[[paste0("b_seg_type", seg)]]
+  }
+  
+  # For arm 2, add arm2 effect
+  if (seg == "normal_rejected") {
+    logit_arm2 <- draws$b_Intercept + draws$b_arm2
+  } else {
+    logit_arm2 <- draws$b_Intercept + draws$b_arm2 + 
+                  draws[[paste0("b_seg_type", seg)]] + 
+                  draws[[paste0("b_arm2:seg_type", seg)]] 
+  }
+  prob_list[[seg]] <- tibble(
+    seg_type = seg,
+    arm = "1",
+    probability = plogis(logit)
+  ) %>%
+    bind_rows(
+      tibble(
+        seg_type = seg,
+        arm = "2",
+        probability = plogis(logit_arm2)
+      )
+    )
+}
+
+prob_df <- bind_rows(prob_list) %>% 
+  mutate(seg_type = factor(seg_type, levels = seg_types),
+         seg_type_pretty = factor(pretty_seg_labels[seg_type], levels=pretty_seg_labels, ordered=TRUE),
+        arm_pretty = pretty_arm_labels[arm]
+  )
+
+summary_df <- prob_df %>%
+  group_by(seg_type, arm) %>%
+  summarise(
+    median_prob = median(probability),
+    lower_2.5 = quantile(probability, 0.025),
+    upper_97.5 = quantile(probability, 0.975),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    seg_type_pretty = factor(pretty_seg_labels[seg_type], levels=pretty_seg_labels, ordered=TRUE),
+    arm_pretty = pretty_arm_labels[arm]
+  )
+
+levels(prob_df$seg_type_pretty)
+
+```
+
+```{r}
+ggplot(summary_df, aes(x = seg_type_pretty, y = median_prob, color = arm, group = arm)) +
+  geom_line(linewidth = 1.1) +
+  geom_point(size = 2) +
+  geom_ribbon(aes(ymin = lower_2.5, ymax = upper_97.5, fill = arm), alpha = 0.2, color = NA) +
+  labs(
+    x = "Segmentation Type",
+    y = "Predicted Probability of False Positive",
+    color = "Arm",
+    fill = "Arm",
+    title = "Predicted Probability of False Positive by Arm and Segmentation Type"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+```
+
+```{r}
+summary_df_mean <- prob_df %>%
+  group_by(seg_type, arm) %>%
+  summarise(
+    mean_prob = mean(probability) * 100,
+    lower_2.5 = quantile(probability, 0.025) * 100,
+    upper_97.5 = quantile(probability, 0.975) * 100,
+    .groups = "drop"
+  ) %>%
+  mutate(seg_type_pretty = factor(pretty_seg_labels[seg_type], levels=pretty_seg_labels, ordered=TRUE))
+
+# Calculate difference significance
+draw_df <- prob_df %>%
+  group_by(seg_type, arm) %>%
+  mutate(draw = row_number()) %>%
+  ungroup()
+arm1_df <- draw_df %>% filter(arm == "1") %>% select(seg_type, draw, probability) %>% rename(prob_arm1 = probability)
+arm2_df <- draw_df %>% filter(arm == "2") %>% select(seg_type, draw, probability) %>% rename(prob_arm2 = probability)
+
+diff_df <- arm1_df %>%
+  inner_join(arm2_df, by = c("seg_type", "draw")) %>%
+  mutate(diff = prob_arm2 - prob_arm1)
+
+diff_summary <- diff_df %>%
+  group_by(seg_type) %>%
+  summarise(
+    mean_diff = mean(diff) * 100,
+    lower_2.5 = quantile(diff, 0.025) * 100,
+    upper_97.5 = quantile(diff, 0.975) * 100,
+    prob_greater0 = mean(diff > 0) * 100,
+    prob_less0 = mean(diff < 0) * 100,
+    .groups = "drop"
+  )
+
+summary_for_report <- summary_df_mean %>% 
+  mutate(
+    Probability = sprintf(
+      "%.2f%% [%.2f, %.2f]",
+      mean_prob, lower_2.5, upper_97.5
+    )
+  ) %>%
+  select(seg_type, arm, Probability) %>%
+  pivot_wider(
+    names_from = arm,
+    names_prefix = "Arm ",
+    values_from = Probability
+  )
+
+diff_summary_clean <- diff_summary %>%
+  mutate(
+    Mean_Diff = sprintf("%.2f", mean_diff),
+    CrI = sprintf("[%.2f, %.2f]", lower_2.5, upper_97.5),
+    Pr_gt0 = sprintf("%.1f%%", prob_greater0),
+    Pr_lt0 = sprintf("%.1f%%", prob_less0)
+  ) %>%
+  select(seg_type, Mean_Diff, CrI, Pr_gt0, Pr_lt0)
+
+final_table <- summary_for_report %>%
+  left_join(diff_summary_clean, by = "seg_type") %>% 
+  mutate(seg_type = factor(pretty_seg_labels[seg_type], levels=pretty_seg_labels, ordered=TRUE))%>%
+  rename('Detection Type' = seg_type,
+         'Mean Difference (%)' = Mean_Diff,
+         '95% CrI' = CrI,
+         'Pr(diff > 0)' = Pr_gt0) %>%
+  select(-Pr_lt0)
+
+# final_table
+
+kable(
+  final_table,
+  digits = 3,
+  caption = "Table 3. Posterior probabilities of False Positives in each arm for each segmentation type."
+)
+```
+
+# Visualise posterior probability distributions for False Positives
+```{r}
+
+position_nudgedodge <- function(x = 0, y = 0, width = 0.75) {
+    ggproto(NULL, PositionNudgedodge,
+        x = x,
+        y = y,
+        width = width
+    )
+}
+
+PositionNudgedodge <- ggproto("PositionNudgedodge", PositionDodge,
+    x = 0,
+    y = 0,
+    width = 0.3,
+
+    setup_params = function(self, data) {
+        l <- ggproto_parent(PositionDodge,self)$setup_params(data)
+        append(l, list(x = self$x, y = self$y))
+    },
+
+    compute_layer = function(self, data, params, layout) {
+        d <- ggproto_parent(PositionNudge,self)$compute_layer(data,params,layout)
+        d <- ggproto_parent(PositionDodge,self)$compute_layer(d,params,layout)
+        d
+    }
+)
+
+library(ggridges)
+ggplot() +
+  geom_density_ridges(
+    data = prob_df,
+    aes(x = probability * 100, y = seg_type_pretty, fill = arm),
+    alpha = 0.4, scale = 1
+  ) +
+  geom_point(
+    data = summary_df_mean,
+    aes(x = mean_prob, y = seg_type_pretty, color = arm),
+    position = position_nudgedodge(y=-0.2, width=0.2),
+    size = 1.5
+  ) +
+  geom_errorbar(
+    data = summary_df_mean,
+    aes(y = seg_type_pretty, xmin = lower_2.5, xmax = upper_97.5, color = arm),
+    height = 0.2,
+    position = position_nudgedodge(y=-0.2, width=0.2)
+  ) +
+  labs(
+    x = "Predicted Probability of False Positives",
+    y = "Detection Type",
+    fill = "Arm",
+    color = "Arm",
+    title = "Posterior distributions and mean predicted probabilities with 95% Credible Interval"
+  ) +
+  theme_minimal() +
+  theme(
+    text = element_text(size = 14),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    axis.text.y = element_text(size=18),
+    plot.title = element_text(hjust = 0.5)
+  )
+
+ggsave("~/OneDrive - University of Adelaide/Code/paper_ready/posterior_ridges.png", width = 12, height = 6, dpi = 700)
+
+```
+
+
+```{r}
+pretty_coef_label <- function(term) {
+  term <- gsub("^b_", "", term)
+
+  # interactions first to not double-overwrite
+  term <- gsub("arm2:seg_typenormal_detected", "Arm 2 × Non-Segmentable, Detected", term)
+  term <- gsub("arm2:seg_typeno_signal", "Arm 2 × Segmentable, Not Detected", term)
+  term <- gsub("arm2:seg_typefailed_segmentation", "Arm 2 × Blank Segmentation", term)
+  term <- gsub("arm2:seg_typesuccessful_segmentation", "Arm 2 × Displayed Segmentation", term)
+  
+  # main effects
+  term <- gsub("arm2", "Arm 2", term)
+  term <- gsub("seg_typenormal_detected", "Detection Type: Non-Segmentable, Detected", term)
+  term <- gsub("seg_typeno_signal", "Detection Type: Segmentable, Not Detected", term)
+  term <- gsub("seg_typefailed_segmentation", "Detection Type: Blank Segmentation", term)
+  term <- gsub("seg_typesuccessful_segmentation", "Detection Type: Displayed Segmentation", term)
+
+  # intercept
+  term <- gsub("Intercept", "Intercept", term)
+
+  return(term)
+}
+
+coef_draws <- as_draws_df(fit)
+
+tidy_fixef <- coef_draws %>%
+  select(starts_with("b_")) %>%
+  pivot_longer(everything(), names_to = "term", values_to = "value") %>%
+  mutate(term_pretty = pretty_coef_label(term))
+
+# order by posterior median
+coef_order <- tidy_fixef %>%
+  group_by(term_pretty) %>%
+  summarise(median = median(value)) %>%
+  arrange(median) %>%
+  pull(term_pretty)
+
+ggplot(tidy_fixef, aes(x = value, y = factor(term_pretty, levels = coef_order))) +
+  stat_halfeye(.width = 0.95, fill = "grey80", color = "black") +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey40") +
+  labs(
+    x = "Posterior Coefficient (log-odds)",
+    y = "Model Term",
+    title = "Posterior Distributions of Fixed Effects (Forest Plot)"
+  ) +
+  theme_minimal(base_size = 14) +
+  theme(
+    plot.title = element_text(size = 18, hjust = 0.5)
+  )
+
+ggsave("~~", width = 12, height = 6, dpi = 700)
+
+```
+
+
+```{r}
+# Model-based marginal means for arm (averaging across seg_type)
+emm_arm_equal <- emmeans(fit, ~ arm, type = "response")    # equal weighting by default
+summary(emm_arm_equal)
+
+```
+
+```{r}
+# Marginal means for seg_type (averaging across arms)
+emm_seg_equal <- emmeans(fit, ~ seg_type, type = "response")
+summary(emm_seg_equal)
+
+```
+
+```{r}
+# Marginal means for arm by seg_type (cell means)
+emm_arm_by_seg <- emmeans(fit, ~ arm | seg_type, type = "response")
+summary(emm_arm_by_seg)
+```
+
+```{r}
+# Pairwise contrast (Arm2 - Arm1) averaged equally across seg_type
+contrast_arm <- contrast(emm_arm_equal, method = "pairwise")
+summary(contrast_arm, infer = TRUE, adjust = "none")  # infer will show CIs (frequentist by default)
+
+```
+
+```{r}
+# Observed (proportional) weighting for arm (weights by seg_type prevalence)
+emm_arm_prop <- emmeans(fit, ~ arm, type = "response", weights = "proportional")
+summary(emm_arm_prop)
+
+```
+
+```{r}
+# extract posterior draws as dataframe (one row per draw)
+draws_df <- as_draws_df(fit)   # posterior::as_draws_df
+
+# verify the coefficient names exist
+head(colnames(draws_df))
+
+# helper: seg types in your model (replace with your exact reference level order)
+seg_types <- c("normal_rejected", "normal_detected", "no_signal", "failed_segmentation", "successful_segmentation")
+arms <- c("1","2")
+
+# helper to safely get column or 0 if absent (baseline)
+getcol <- function(d, nm) if(nm %in% names(d)) d[[nm]] else 0
+
+# build tibble of probabilities for each .draw, seg_type, arm
+prob_list <- list()
+i <- 1
+for(seg in seg_types){
+  for(arm in arms){
+    # compute logits vectorized across draws
+    if(seg == "normal_rejected"){
+      logit <- draws_df$b_Intercept
+    } else {
+      sname <- paste0("b_seg_type", seg)
+      logit <- draws_df$b_Intercept + getcol(draws_df, sname)
+    }
+
+    if(arm == "2"){
+      logit <- logit + getcol(draws_df, "b_arm2")
+      if(seg != "normal_rejected"){
+        iname <- paste0("b_arm2:seg_type", seg)
+        logit <- logit + getcol(draws_df, iname)
+      }
+    }
+    prob_vec <- plogis(logit)
+    prob_list[[i]] <- tibble(.draw = draws_df$.draw %||% seq_len(nrow(draws_df)),
+                             seg_type = seg,
+                             arm = arm,
+                             probability = prob_vec)
+    i <- i + 1
+  }
+}
+prob_df_draws <- bind_rows(prob_list)
+# check
+prob_df_draws %>% group_by(seg_type, arm) %>% summarize(n_draws = n()) 
+
+# Equal-weight: average probabilities across seg_types **within each draw**, then compare
+overall_equal <- prob_df_draws %>%
+  group_by(.draw, arm) %>%
+  summarize(mean_prob = mean(probability), .groups = "drop") %>%
+  pivot_wider(names_from = arm, values_from = mean_prob, names_prefix = "arm") %>%
+  mutate(diff = arm2 - arm1)
+
+# summarise posterior
+overall_equal_summary <- overall_equal %>%
+  summarize(
+    mean_diff = mean(diff)*100,
+    lower = quantile(diff, 0.025)*100,
+    upper = quantile(diff, 0.975)*100,
+    Pr_arm2_gt_arm1 = mean(diff > 0)*100
+  )
+overall_equal_summary
+
+```
+
+```{r}
+# library(readr)
+categorised_glmer_df <- read_csv("categorised_segs_data.csv")
+
+# compute prevalence of seg_type in original data
+prevalence <- categorised_glmer_df %>%
+  count(seg_type) %>%
+  mutate(prop = n / sum(n)) %>%
+  select(seg_type, prop)
+
+# weighted average per draw
+overall_weighted <- prob_df_draws %>%
+  left_join(prevalence, by = "seg_type") %>%
+  group_by(.draw, arm) %>%
+  summarize(weighted_prob = sum(probability * prop), .groups="drop") %>%
+  pivot_wider(names_from = arm, values_from = weighted_prob, names_prefix = "arm") %>%
+  mutate(diff = arm2 - arm1)
+
+
+overall_weighted_summary <- overall_weighted %>%
+  summarize(
+    mean_diff = mean(diff)*100,
+    lower = quantile(diff, 0.025)*100,
+    upper = quantile(diff, 0.975)*100,
+    Pr_arm2_gt_arm1 = mean(diff > 0)*100
+  )
+overall_weighted_summary
+```
+
+```{r}
+# library(dplyr)
+fpr <- categorised_glmer_df %>%
+  group_by(arm) %>%
+  summarise(fpr = mean(reader_confusion == "FP"))
+fpr
+
+fp_mat <- categorised_glmer_df %>%
+  group_by(arm) %>%
+  summarise(fp_count = sum(reader_confusion == "FP")) %>%
+  pull(fp_count) %>%
+  as.matrix()
+
+chisq.test(fp_mat)
+```
+
+# Miss Correlations
+```{r}
+# library(tidyverse)
+# install.packages("psych")
+library(psych)
+
+miss_df <- categorised_glmer_df %>%
+  mutate(miss = reader_confusion == "FN",
+         case_id = paste(StudyInstanceUID, classification_finding, sep="_")) %>%
+  group_by(arm) %>%
+  nest()
+
+compare_phi <- function(data) {
+  mat <- data %>%
+    select(reader, case_id, miss) %>%
+    pivot_wider(names_from = reader, values_from = miss) %>%
+    select(-case_id) %>%
+    as.matrix() 
+  
+  phi_matrix <- matrix(NA, length(readers), length(readers), dimnames = list(readers, readers))
+  for (i in seq_along(readers)) {
+    for (j in seq_along(readers)) {
+      if (i == j) {
+        phi_matrix[i, j] <- 1
+      } else {
+        x <- mat[, i]
+        y <- mat[, j]
+        
+        # Build the 2x2 contingency table
+        tbl <- table(x, y)
+  
+        # Only compute phi if the table has all required cells
+        if (all(dim(tbl) == c(2, 2))) {
+          phi_matrix[i, j] <- phi(tbl)
+        }
+      }
+    }
+  }
+  phi_matrix
+}
+
+results <- miss_df %>% 
+  mutate(phi_matrix = map(data, compare_phi))
+
+arm1_phi <- results$phi_matrix[[1]]
+arm2_phi <- results$phi_matrix[[2]]
+
+phi_vals_1 <- arm1_phi[upper.tri(arm1_phi)]
+phi_vals_2 <- arm2_phi[upper.tri(arm2_phi)]
+summary(phi_vals_1)
+summary(phi_vals_2)
+wilcox.test(phi_vals_1, phi_vals_2)
+
+library(ggplot2)
+data.frame(phi_vals_1, phi_vals_2) %>%
+  pivot_longer(cols=c(phi_vals_1, phi_vals_2), names_to = "arm", values_to = "phi") %>%
+  ggplot(aes(x = phi, group=arm, color=arm, fill=arm)) + 
+  geom_histogram(bins=30)
+
+```
+
+```{r}
+segmentable <- c("successful_segmentation","failed_segmentation", "no_signal")
+nonsegmentable <- c("normal_rejected","normal_detected")
+
+group_probs <- prob_df_draws %>%
+  mutate(group = case_when(
+    seg_type %in% segmentable ~ "segmentable",
+    seg_type %in% nonsegmentable ~ "nonsegmentable"
+  )) %>%
+  group_by(.draw, group) %>%
+  summarize(mean_prob = mean(probability), .groups="drop")
+
+# compute diff = segmentable - nonsegmentable per draw
+group_diff <- group_probs %>%
+  pivot_wider(names_from = group, values_from = mean_prob) %>%
+  mutate(diff = segmentable - nonsegmentable)
+
+group_summary <- group_diff %>%
+  summarize(
+    mean_diff = mean(diff)*100,
+    lower = quantile(diff,0.025)*100,
+    upper = quantile(diff,0.975)*100,
+    Pr_seg_gt_nonseg = mean(diff > 0)
+  )
+
+```
+
+```{r}
+segmentable <- c("successful_segmentation","failed_segmentation", "no_signal")
+nonsegmentable <- c("normal_rejected","normal_detected")
+
+group_probs <- prob_df_draws %>%
+  filter(arm==2) %>%
+  mutate(group = case_when(
+    seg_type %in% segmentable ~ "segmentable",
+    seg_type %in% nonsegmentable ~ "nonsegmentable"
+  )) %>%
+  group_by(.draw, group) %>%
+  summarize(mean_prob = mean(probability), .groups="drop")
+
+overall_group_weighted <- prob_df_draws %>%
+  left_join(prevalence, by = "seg_type") %>%
+  mutate(group = case_when(
+    seg_type %in% segmentable ~ "segmentable",
+    seg_type %in% nonsegmentable ~ "nonsegmentable"
+  )) %>%
+  group_by(.draw, group) %>%
+  summarize(weighted_prob = sum(probability * prop), .groups="drop") %>%
+  pivot_wider(names_from = group, values_from = weighted_prob) %>%
+  mutate(diff = segmentable - nonsegmentable)
+
+
+overall_weighted_group_summary <- overall_weighted %>%
+  summarize(
+    mean_diff = mean(diff)*100,
+    lower = quantile(diff, 0.025)*100,
+    upper = quantile(diff, 0.975)*100,
+    Pr_seg_gt_nonseg = mean(diff > 0)*100
+  )
+
+```
+
+
+```{r}
+# example: "detected non-seg" = normal_detected; "detected seg" = successful + failed
+detected_probs <- prob_df_draws %>%
+  filter(seg_type %in% c("normal_detected", "failed_segmentation", "successful_segmentation")) %>%
+  filter(arm == 2) %>%
+  mutate(group = if_else(seg_type == "normal_detected", "detected_nonseg", "detected_seg")) %>%
+  group_by(.draw, group) %>%
+  summarize(mean_prob = mean(probability), .groups = "drop") %>%
+  pivot_wider(names_from = group, values_from = mean_prob) %>%
+  mutate(diff = detected_seg - detected_nonseg)
+
+detected_summary <- detected_probs %>%
+  summarize(
+    mean_diff = mean(diff)*100,
+    lower = quantile(diff,0.025)*100,
+    upper = quantile(diff,0.975)*100,
+    Pr_detected_seg_gt_nonseg = mean(diff > 0)*100
+  )
+
+
+```
+
+```{r}
+# example: "detected non-seg" = normal_detected; "detected seg" = successful + failed
+detected_probs_1 <- prob_df_draws %>%
+  filter(seg_type %in% c("normal_detected","successful_segmentation")) %>%
+  filter(arm == 1) %>%
+  mutate(group = if_else(seg_type == "normal_detected", "detected_nonseg", "detected_seg")) %>%
+  group_by(.draw, group) %>%
+  summarize(mean_prob = mean(probability), .groups = "drop") %>%
+  pivot_wider(names_from = group, values_from = mean_prob) %>%
+  mutate(diff = detected_seg - detected_nonseg)
+
+detected_summary_1 <- detected_probs_1 %>%
+  summarize(
+    mean_diff = mean(diff)*100,
+    lower = quantile(diff,0.025)*100,
+    upper = quantile(diff,0.975)*100,
+    Pr_detected_seg_lt_nonseg = mean(diff < 0)*100
+  )
+detected_summary_1
+```
+
+
+```{r}
+# example: "detected non-seg" = normal_detected; "detected seg" = successful + failed
+detected_probs_2 <- prob_df_draws %>%
+  filter(seg_type %in% c("normal_detected","successful_segmentation")) %>%
+  filter(arm == 2) %>%
+  mutate(group = if_else(seg_type == "normal_detected", "detected_nonseg", "detected_seg")) %>%
+  group_by(.draw, group) %>%
+  summarize(mean_prob = mean(probability), .groups = "drop") %>%
+  pivot_wider(names_from = group, values_from = mean_prob) %>%
+  mutate(diff = detected_seg - detected_nonseg)
+
+detected_summary_2 <- detected_probs_2 %>%
+  summarize(
+    mean_diff = mean(diff)*100,
+    lower = quantile(diff,0.025)*100,
+    upper = quantile(diff,0.975)*100,
+    Pr_detected_seg_lt_nonseg = mean(diff > 0)*100
+  )
+detected_summary_2
+```
+
